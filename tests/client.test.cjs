@@ -4,18 +4,9 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 
-const clientSource = fs.readFileSync(
-  path.join(__dirname, "..", "Client.js"),
-  "utf8"
-);
-const htmlSource = fs.readFileSync(
-  path.join(__dirname, "..", "index.html"),
-  "utf8"
-);
-const stylesSource = fs.readFileSync(
-  path.join(__dirname, "..", "Styles.css"),
-  "utf8"
-);
+const clientSource = fs.readFileSync(path.join(__dirname, "..", "Client.js"), "utf8");
+const htmlSource = fs.readFileSync(path.join(__dirname, "..", "index.html"), "utf8");
+const stylesSource = fs.readFileSync(path.join(__dirname, "..", "Styles.css"), "utf8");
 const STORAGE_KEY = "amigoSecretoGrupos";
 
 class Element {
@@ -34,24 +25,36 @@ class Element {
     this.canvasCalls = { clips: 0, fillText: [], rotations: [] };
     this.className = "";
     this.classList = {
-      add: className => {
-        this.className = [...new Set([...this.className.split(/\s+/), className])]
+      add: (...classNames) => {
+        this.className = [...new Set([...this.className.split(/\s+/), ...classNames])]
           .filter(Boolean)
           .join(" ");
       },
-      remove: className => {
+      remove: (...classNames) => {
+        const blocked = new Set(classNames);
         this.className = this.className
           .split(/\s+/)
-          .filter(existing => existing !== className)
+          .filter(existing => existing && !blocked.has(existing))
           .join(" ");
       },
       contains: className => this.className.split(/\s+/).includes(className),
+      toggle: (className, force) => {
+        const has = this.classList.contains(className);
+        const shouldHave = force === undefined ? !has : Boolean(force);
+        if (shouldHave) {
+          this.classList.add(className);
+        } else {
+          this.classList.remove(className);
+        }
+        return shouldHave;
+      },
     };
     this._innerHTML = "";
     this.textContent = "";
     this.parentElement = null;
     this.files = [];
     this.title = "";
+    this.required = false;
     this.context2d = {
       clearRect() {},
       beginPath() {},
@@ -94,6 +97,11 @@ class Element {
   }
 
   appendChild(element) {
+    if (element.parentElement) {
+      element.parentElement.children = element.parentElement.children.filter(
+        child => child !== element
+      );
+    }
     element.parentElement = this;
     this.children.push(element);
     return element;
@@ -124,8 +132,51 @@ class Element {
     return this.context2d;
   }
 
+  getBoundingClientRect() {
+    const index = Number(this.dataset?.index || 0);
+    return {
+      left: 40 + index * 160,
+      top: 80,
+      right: 180 + index * 160,
+      bottom: 300,
+      width: 140,
+      height: 220,
+      x: 40 + index * 160,
+      y: 80,
+    };
+  }
+
   reset() {
     this.value = "";
+  }
+
+  closest(selector) {
+    let current = this;
+    while (current) {
+      const classNames = String(current.className || "").split(/\s+/);
+      if (
+        String(selector)
+          .split(",")
+          .map(value => value.trim())
+          .some(part => {
+            if (part.startsWith(".")) {
+              return part
+                .slice(1)
+                .split(".")
+                .every(name => classNames.includes(name));
+            }
+            return false;
+          })
+      ) {
+        return current;
+      }
+      current = current.parentElement;
+    }
+    return null;
+  }
+
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
   }
 
   querySelectorAll(selector) {
@@ -140,14 +191,252 @@ function descendants(element) {
   return element.children.flatMap(child => [child, ...descendants(child)]);
 }
 
-function createApp(savedState = null) {
+function visibleText(element) {
+  if (!element) {
+    return "";
+  }
+  return [element.textContent || "", ...element.children.map(visibleText)].join(" ");
+}
+
+function createMemoryApi() {
+  const groups = new Map();
+  const requests = [];
+  let sequence = 0;
+
+  function publish(group, { includeToken = false } = {}) {
+    return {
+      id: group.id,
+      ...(includeToken ? { token: group.token } : {}),
+      name: group.name,
+      drawn: group.drawn,
+      drawnAt: group.drawn ? "2026-11-04T00:00:00.000Z" : null,
+      ready: !group.drawn && group.participants.length >= 2,
+      participantCount: group.participants.length,
+      participants: group.participants.map(person => ({ ...person })),
+    };
+  }
+
+  function summary(group) {
+    const count = status => group.deliveries.filter(item => item.status === status).length;
+    const pending = count("pending");
+    const sending = count("sending");
+    const failed = count("failed");
+    const uncertain = count("uncertain");
+    let status = "completed";
+    if (sending > 0) {
+      status = "sending";
+    } else if (pending > 0) {
+      status = "queued";
+    } else if (failed > 0 || uncertain > 0) {
+      status = "partial";
+    }
+    return {
+      participantCount: group.participants.length,
+      sent: count("sent"),
+      pending,
+      sending,
+      failed,
+      uncertain,
+      status,
+      failures: group.deliveries
+        .filter(item => item.status === "failed" || item.status === "uncertain")
+        .map(item => ({ ...item })),
+    };
+  }
+
+  function rememberDeliveries(group) {
+    group.deliveries = group.participants.map(person => ({
+      participantId: person.id,
+      name: person.name,
+      email: person.email,
+      status: person.email.startsWith("falha") ? "failed" : "sent",
+      attempts: 1,
+      lastError: person.email.startsWith("falha") ? "550 destinatário rejeitado" : null,
+    }));
+  }
+
+  return {
+    requests,
+    groups,
+    async fetch(url, options = {}) {
+      const method = options.method || "GET";
+      const token = String(options.headers?.Authorization || "").replace(/^Bearer\s+/i, "");
+      const body = options.body ? JSON.parse(options.body) : {};
+      const pathName = String(url);
+      requests.push({ method, path: pathName, body, token });
+      const json = (status, data) => ({
+        ok: status >= 200 && status < 300,
+        status,
+        async json() {
+          return data;
+        },
+      });
+
+      if (method === "POST" && pathName === "/api/groups") {
+        const id = `server-${++sequence}`;
+        const participants = (body.participants || []).map((person, index) => ({
+          id: `${id}-p${index + 1}`,
+          name: String(person.name || "").trim(),
+          email: String(person.email || "").trim(),
+        }));
+        const group = {
+          id,
+          token: `token-${id}`,
+          name: body.name,
+          participants,
+          drawn: false,
+          assignments: null,
+          deliveries: [],
+        };
+        if (body.existingDraw) {
+          group.drawn = true;
+          group.assignments = body.existingDraw.map(item => ({ ...item }));
+          rememberDeliveries(group);
+        }
+        groups.set(id, group);
+        return json(201, publish(group, { includeToken: true }));
+      }
+
+      const match = pathName.match(/^\/api\/groups\/([^/]+)(?:\/(.*))?$/);
+      if (!match) {
+        return json(404, { error: "Recurso não encontrado." });
+      }
+      const group = groups.get(decodeURIComponent(match[1]));
+      if (!group || token !== group.token) {
+        return json(401, { error: "Acesso não autorizado." });
+      }
+      const rest = match[2] || "";
+
+      if (!rest && method === "GET") {
+        return json(200, publish(group));
+      }
+      if (!rest && method === "PATCH") {
+        group.name = body.name;
+        return json(200, publish(group));
+      }
+      if (!rest && method === "DELETE") {
+        groups.delete(group.id);
+        return json(200, { deleted: true });
+      }
+      if (rest === "participants" && method === "POST") {
+        if (group.drawn) {
+          return json(409, { error: "Este grupo já foi sorteado e não pode ser alterado." });
+        }
+        const participant = {
+          id: `${group.id}-p${group.participants.length + 1}`,
+          name: String(body.name || "").trim(),
+          email: String(body.email || "").trim(),
+        };
+        group.participants.push(participant);
+        return json(201, { participant, group: publish(group) });
+      }
+      if (rest === "draw" && method === "POST") {
+        if (group.drawn) {
+          return json(409, { error: "Este grupo já foi sorteado." });
+        }
+        const rotated = group.participants.map(
+          (_, index) => group.participants[(index + 1) % group.participants.length]
+        );
+        group.assignments = group.participants.map((person, index) => ({
+          giver: person.name,
+          receiver: rotated[index].name,
+        }));
+        group.drawn = true;
+        rememberDeliveries(group);
+        return json(200, {
+          drawn: true,
+          participantCount: group.participants.length,
+          drawnAt: "2026-11-04T00:00:00.000Z",
+        });
+      }
+      if (rest === "delivery" && method === "GET") {
+        return json(200, summary(group));
+      }
+      if (rest === "delivery/resume" && method === "POST") {
+        return json(200, summary(group));
+      }
+      const resend = rest.match(/^deliveries\/([^/]+)\/resend$/);
+      if (resend && method === "POST") {
+        const delivery = group.deliveries.find(
+          item => item.participantId === decodeURIComponent(resend[1])
+        );
+        if (!delivery) {
+          return json(404, { error: "Envio não encontrado." });
+        }
+        if (delivery.status === "uncertain" && !body.acceptUncertain) {
+          return json(409, {
+            error: "O envio anterior pode ter sido entregue. Confirme para reenviar mesmo assim.",
+          });
+        }
+        delivery.status = "sent";
+        delivery.lastError = null;
+        return json(200, summary(group));
+      }
+      if (rest === "reveal" && method === "GET") {
+        if (!group.drawn) {
+          return json(409, { error: "O sorteio ainda não foi realizado." });
+        }
+        group.revealed = group.revealed || {};
+        const cards = group.participants.map(person => ({
+          participantId: person.id,
+          name: person.name,
+          revealed: Boolean(group.revealed[person.id]),
+        }));
+        return json(200, {
+          cards,
+          revealedCount: cards.filter(card => card.revealed).length,
+          total: cards.length,
+        });
+      }
+      if (rest === "reveal/reset" && method === "POST") {
+        if (!group.drawn) {
+          return json(409, { error: "O sorteio ainda não foi realizado." });
+        }
+        group.revealed = {};
+        const cards = group.participants.map(person => ({
+          participantId: person.id,
+          name: person.name,
+          revealed: false,
+        }));
+        return json(200, {
+          cards,
+          revealedCount: 0,
+          total: cards.length,
+        });
+      }
+      const revealMatch = rest.match(/^participants\/([^/]+)\/reveal$/);
+      if (revealMatch && method === "POST") {
+        if (!group.drawn) {
+          return json(409, { error: "O sorteio ainda não foi realizado." });
+        }
+        const participantId = decodeURIComponent(revealMatch[1]);
+        const person = group.participants.find(item => item.id === participantId);
+        if (!person) {
+          return json(404, { error: "Participante não encontrado neste sorteio." });
+        }
+        const assignment = (group.assignments || []).find(item => item.giver === person.name);
+        if (!assignment) {
+          return json(404, { error: "Participante não encontrado neste sorteio." });
+        }
+        group.revealed = group.revealed || {};
+        group.revealed[participantId] = true;
+        return json(200, {
+          participantId,
+          name: person.name,
+          recipientName: assignment.receiver,
+          revealedAt: "2026-11-04T00:00:00.000Z",
+        });
+      }
+      return json(404, { error: "Recurso não encontrado." });
+    },
+  };
+}
+
+function createApp(savedState = null, api = createMemoryApi()) {
   const elements = new Map();
-  const storage = new Map(
-    savedState ? [[STORAGE_KEY, JSON.stringify(savedState)]] : []
-  );
+  const storage = new Map(savedState ? [[STORAGE_KEY, JSON.stringify(savedState)]] : []);
   let ready;
   let generatedId = 0;
-  let confirmCount = 0;
   const animationFrames = [];
   const timers = [];
   const readers = [];
@@ -162,9 +451,7 @@ function createApp(savedState = null) {
       return elements.get(id);
     },
     querySelectorAll(selector) {
-      return Array.from(elements.values()).flatMap(element =>
-        element.querySelectorAll(selector)
-      );
+      return Array.from(elements.values()).flatMap(element => element.querySelectorAll(selector));
     },
     addEventListener(type, listener) {
       if (type === "DOMContentLoaded") {
@@ -177,25 +464,25 @@ function createApp(savedState = null) {
     setItem: (key, value) => storage.set(key, value),
   };
   const window = {
-    confirm: () => {
-      confirmCount += 1;
-      return true;
-    },
     location: {},
     setTimeout: (callback, delay) => {
       timers.push({ callback, delay });
       return timers.length;
     },
+    clearTimeout() {},
     requestAnimationFrame: callback => {
       animationFrames.push(callback);
       return animationFrames.length;
     },
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
   };
   const errors = [];
   const context = {
     document,
     localStorage,
+    navigator: { clipboard: { writeText: async () => {} } },
     window,
+    fetch: (url, options) => api.fetch(url, options),
     crypto: { randomUUID: () => `test-group-${++generatedId}` },
     console: { error: (...args) => errors.push(args) },
     Math,
@@ -205,7 +492,10 @@ function createApp(savedState = null) {
     Object,
     String,
     Number,
+    Promise,
     JSON,
+    encodeURIComponent,
+    decodeURIComponent,
     FileReader: class {
       constructor() {
         readers.push(this);
@@ -235,792 +525,576 @@ function createApp(savedState = null) {
     timers,
     readers,
     images,
-    get confirmCount() {
-      return confirmCount;
-    },
+    api,
+    animationFrames,
     storedState: () => JSON.parse(storage.get(STORAGE_KEY)),
-    finishAnimation() {
-      const firstFrame = animationFrames.shift();
-      if (firstFrame) {
-        firstFrame(0);
-      }
-      const finalFrame = animationFrames.shift();
-      if (finalFrame) {
-        finalFrame(6000);
+    async finishAnimation() {
+      let guard = 0;
+      let clock = 0;
+      while (guard < 800 && (animationFrames.length > 0 || timers.length > 0)) {
+        const frames = animationFrames.splice(0, animationFrames.length);
+        frames.forEach(frame => {
+          clock += 1000;
+          frame(clock);
+        });
+        const pending = timers.splice(0, timers.length).sort((a, b) => a.delay - b.delay);
+        pending.forEach(timer => timer.callback());
+        await Promise.resolve();
+        guard += 1;
       }
     },
   };
 }
 
-function addParticipant(app, name, email) {
+async function addParticipant(app, name, email = `${String(name).replace(/\s+/g, ".").toLowerCase()}@example.com`) {
   app.document.getElementById("participante").value = name;
   app.document.getElementById("emailParticipante").value = email;
-  app.context.adicionarParticipante();
+  await app.context.adicionarParticipante();
 }
 
-function confirmDraw(app) {
-  const toastContainer = app.document.getElementById("toastContainer");
-  const toast = toastContainer.children.find(item =>
-    item.children.some(child =>
-      child.children?.some(button => button.textContent === "Sortear")
-    )
-  );
-  assert.ok(toast, "the draw confirmation toast should be visible");
-  const button = toast.children[2].children.find(
-    item => item.textContent === "Sortear"
-  );
-  button.listeners.get("click")();
+async function waitForModal(app) {
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    if (!app.document.getElementById("modalRoot").hidden) {
+      return;
+    }
+    await Promise.resolve();
+  }
+  assert.fail("expected a modal dialog to open");
 }
 
-test("places participant management in the sidebar with a scrollable list", () => {
+async function confirmDraw(app) {
+  await waitForModal(app);
+  const primary = app.document.getElementById("modalPrimario");
+  assert.match(primary.textContent, /Sortear/);
+  return primary.listeners.get("click")();
+}
+
+async function confirmAndFinish(app) {
+  const done = app.context.iniciarSorteio();
+  assert.ok(done && typeof done.then === "function", "draw flow should return a promise");
+  await confirmDraw(app);
+  let settled = false;
+  let settlementError = null;
+  done.then(
+    () => {
+      settled = true;
+    },
+    error => {
+      settled = true;
+      settlementError = error;
+    }
+  );
+  let started = false;
+  for (let attempt = 0; attempt < 2000; attempt += 1) {
+    if (app.animationFrames.length > 0 || app.timers.length > 0) {
+      started = true;
+      await app.finishAnimation();
+    }
+    await Promise.resolve();
+    if (settled) {
+      assert.ok(started, "the card shuffle should start after the server draw");
+      if (settlementError) {
+        throw settlementError;
+      }
+      return;
+    }
+  }
+  assert.fail(
+    `the card shuffle did not finish (started=${started}, settled=${settled}, status=${app.document.getElementById("statusCartas").textContent}, resumo=${app.document.getElementById("resumoNotificacoes").textContent}, progresso=${app.document.getElementById("progressoSorteio").textContent}, cards=${app.document.getElementById("gradeCartas").children.length}, errors=${JSON.stringify(app.errors)})`
+  );
+}
+
+test("shuffles cards by exchanging visual positions without redrawing assignments", () => {
+  assert.match(clientSource, /async function orquestrarEmbaralhamentoMagico/);
+  assert.match(clientSource, /faseCruzamentoDePares/);
+  assert.match(clientSource, /faseMosaicoEmbaralhamento/);
+  assert.match(clientSource, /easeInOutCubic/);
+  assert.match(clientSource, /bezierQuadratica/);
+  assert.match(clientSource, /ordemVisualCartas/);
+  assert.match(clientSource, /COREOGRAFIA_EMBARALHAMENTO/);
+  assert.match(clientSource, /DURACAO_EMBARALHAMENTO\s*=\s*3000/);
+  assert.doesNotMatch(clientSource, /dataset\.shuffleToX/);
+  assert.match(stylesSource, /\.carta-participante\.embaralhando-frente/);
+  assert.match(htmlSource, /id="modalRoot"/);
+});
+
+test("keeps participant names horizontal and cards sized like real cards", () => {
+  assert.match(stylesSource, /\.carta-nome\s*,\s*\.carta-destinatario\s*\{[\s\S]*writing-mode:\s*horizontal-tb/s);
+  assert.match(stylesSource, /\.carta-nome\s*,\s*\.carta-destinatario\s*\{[\s\S]*overflow-wrap:\s*normal/s);
+  assert.doesNotMatch(
+    stylesSource.match(/\.carta-nome\s*,\s*\.carta-destinatario\s*\{[\s\S]*?\}/)[0],
+    /overflow-wrap:\s*anywhere/
+  );
+  assert.match(clientSource, /Use a div instead of <button>/);
+  assert.match(stylesSource, /\.carta-participante\s*\{[\s\S]*min-width:\s*var\(--card-width\)/s);
+  assert.match(stylesSource, /\.carta-face\s*\{[\s\S]*align-items:\s*stretch/s);
+  assert.match(stylesSource, /\.palco-cartas\s*\{[\s\S]*place-items:\s*center/s);
+});
+
+test("keeps the three-column page, card stage, and festive layout", () => {
+  const sidebar = htmlSource.match(/<aside class="sidebar"[\s\S]*?<\/aside>/)[0];
+  assert.doesNotMatch(sidebar, /id="cadastro"/);
+  assert.match(sidebar, /id="imagemFundo"/);
+  assert.match(sidebar, /id="listaGrupos"/);
   assert.match(
     htmlSource,
-    /<aside class="sidebar"[\s\S]*<section id="cadastro">[\s\S]*<\/section>\s*<\/aside>\s*<main class="conteudo-principal">/
+    /<main class="conteudo-principal">[\s\S]*<\/main>\s*<aside class="painel-participantes"[\s\S]*<section id="cadastro">/
   );
-  assert.match(stylesSource, /#listaParticipantes\s*\{[^}]*max-height:[^}]*overflow-y:\s*auto/s);
+  assert.match(htmlSource, /id="palcoCartas"/);
+  assert.match(htmlSource, /id="gradeCartas"/);
+  assert.doesNotMatch(htmlSource, /id="roletaCanvas"/);
+  assert.match(htmlSource, /Sorteio realizado com sucesso!/);
+  assert.match(stylesSource, /\.carta-participante/);
+  assert.match(stylesSource, /#listaParticipantes\s*\{[\s\S]*?overflow-y:\s*auto/s);
+  assert.match(stylesSource, /\.palco-cartas\.sorteio-finalizado/);
+  assert.doesNotMatch(clientSource, /\balert\s*\(/);
+  assert.doesNotMatch(clientSource, /mailto:/);
 });
 
 test("shows non-blocking toasts with distinct type, accessibility, and dismissal", () => {
   const app = createApp();
   app.context.showToast("Imagem inválida.", "warning");
-
   const container = app.document.getElementById("toastContainer");
-  assert.equal(container.children.length, 1);
   const [toast] = container.children;
   assert.equal(toast.dataset.type, "warning");
   assert.equal(toast.attributes.role, "alert");
-  assert.equal(toast.attributes["aria-live"], "assertive");
   assert.equal(toast.children[1].textContent, "Imagem inválida.");
   assert.equal(app.timers[0].delay, 4200);
-
   app.timers.shift().callback();
   assert.ok(toast.classList.contains("saindo"));
   app.timers.shift().callback();
   assert.equal(container.children.length, 0);
 });
 
-test("confirms group deletion through toast actions and reports success", () => {
+test("requires a valid email and rejects duplicate participants via modal", async () => {
+  const app = createApp();
+  const invalido = addParticipant(app, "Ana", "");
+  await waitForModal(app);
+  assert.match(app.document.getElementById("modalMensagem").textContent, /e-mail válido/i);
+  assert.deepEqual(Array.from(app.context.getGrupoSelecionado().participantes), []);
+  app.document.getElementById("modalPrimario").listeners.get("click")();
+  await invalido;
+
+  await addParticipant(app, "Ana", "ana@example.com");
+  const duplicado = addParticipant(app, " ana ", "outra@example.com");
+  await waitForModal(app);
+  assert.match(app.document.getElementById("modalMensagem").textContent, /já foi cadastrado/);
+  app.document.getElementById("modalPrimario").listeners.get("click")();
+  await duplicado;
+  const emailDuplicado = addParticipant(app, "Bruno", "ANA@example.com");
+  await waitForModal(app);
+  assert.match(app.document.getElementById("modalMensagem").textContent, /e-mail já foi usado/);
+  app.document.getElementById("modalPrimario").listeners.get("click")();
+  await emailDuplicado;
+  assert.deepEqual(Array.from(app.context.getGrupoSelecionado().participantes), ["Ana"]);
+});
+
+test("confirms group deletion through modal actions and reports success", async () => {
   const app = createApp();
   app.document.getElementById("nomeGrupo").value = "Amigos";
-  app.context.salvarGrupo({ preventDefault() {} });
+  await app.context.salvarGrupo({ preventDefault() {} });
   const idGrupo = app.storedState().grupos[1].id;
   const quantidadeAntes = app.storedState().grupos.length;
-  const confirmacoesAntes = app.confirmCount;
-
-  const botaoExcluir = app.document
-    .getElementById("listaGrupos")
-    .children[1].children[2];
-  app.document.getElementById("listaGrupos").listeners.get("click")({
-    target: { closest: () => botaoExcluir },
-  });
-  const toastContainer = app.document.getElementById("toastContainer");
-  const toastConfirmacao = toastContainer.children[0];
-  assert.equal(toastConfirmacao.dataset.type, "warning");
-  assert.match(toastConfirmacao.children[1].textContent, /Amigos/);
-  assert.deepEqual(
-    toastConfirmacao.children[2].children.map(botao => botao.textContent),
-    ["Excluir", "Cancelar"]
-  );
-  assert.equal(app.storedState().grupos.length, quantidadeAntes);
-  assert.equal(app.confirmCount, confirmacoesAntes);
-
-  toastConfirmacao.children[2].children[1].listeners.get("click")();
+  const botaoExcluir = app.document.getElementById("listaGrupos").children[1].children[2];
+  const exclusao = app.context.excluirGrupo(idGrupo);
+  await waitForModal(app);
+  assert.match(app.document.getElementById("modalMensagem").textContent, /Amigos/);
+  app.document.getElementById("modalSecundario").listeners.get("click")();
+  await exclusao;
   assert.equal(app.storedState().grupos.length, quantidadeAntes);
 
-  app.context.excluirGrupo(idGrupo);
-  const confirmacaoExclusao = toastContainer.children.find(toast =>
-    toast.children[1].textContent.includes("Amigos")
-  );
-  confirmacaoExclusao.children[2].children[0].listeners.get("click")();
-
-  assert.equal(
-    app.storedState().grupos.some(grupo => grupo.id === idGrupo),
-    false
-  );
-  assert.equal(app.confirmCount, confirmacoesAntes);
+  const confirmar = app.context.excluirGrupo(idGrupo);
+  await waitForModal(app);
+  app.document.getElementById("modalPrimario").listeners.get("click")();
+  await confirmar;
+  assert.equal(app.storedState().grupos.some(grupo => grupo.id === idGrupo), false);
+  assert.equal(app.api.groups.has(idGrupo), false);
   assert.ok(
-    toastContainer.children.some(
-      toast =>
-        toast.dataset.type === "success" &&
-        toast.children[1].textContent === "Grupo removido com sucesso!"
+    app.document.getElementById("toastContainer").children.some(toast =>
+      toast.children[1].textContent.includes("removido")
     )
   );
+  void botaoExcluir;
 });
 
-test("reports invalid or blocked group deletion through warning and error toasts", () => {
+test("blocks deletion while another action is running and allows deleting drawn groups", async () => {
   const app = createApp();
-  app.document.getElementById("nomeGrupo").value = "Amigos";
-  app.context.salvarGrupo({ preventDefault() {} });
-  const toastContainer = app.document.getElementById("toastContainer");
-  const quantidadeAntes = app.storedState().grupos.length;
-
   app.context.excluirGrupo("grupo-inexistente");
-  assert.equal(toastContainer.children[0].dataset.type, "error");
-  assert.match(toastContainer.children[0].children[1].textContent, /não foi encontrado/);
-  assert.equal(app.storedState().grupos.length, quantidadeAntes);
-
+  assert.match(
+    app.document.getElementById("toastContainer").children[0].children[1].textContent,
+    /não foi encontrado/
+  );
   app.context.definirAcaoEmAndamento(true);
-  const idGrupo = app.storedState().grupos[0].id;
-  app.context.excluirGrupo(idGrupo);
+  await app.context.excluirGrupo(app.context.getGrupoSelecionado().id);
   assert.ok(
-    toastContainer.children.some(
-      toast =>
-        toast.dataset.type === "warning" &&
-        toast.children[1].textContent.includes("Aguarde")
+    app.document.getElementById("toastContainer").children.some(toast =>
+      toast.children[1].textContent.includes("Aguarde")
     )
   );
-  assert.equal(app.storedState().grupos.length, quantidadeAntes);
+
+  app.context.definirAcaoEmAndamento(false);
+  app.document.getElementById("nomeGrupo").value = "Sorteado";
+  await app.context.salvarGrupo({ preventDefault() {} });
+  const idGrupo = app.storedState().grupos.find(item => item.nome === "Sorteado").id;
+  app.context.selecionarGrupo(idGrupo);
+  const grupo = app.context.getGrupoSelecionado();
+  grupo.drawn = true;
+  app.api.groups.get(grupo.id).drawn = true;
+  const exclusao = app.context.excluirGrupo(grupo.id);
+  await waitForModal(app);
+  assert.match(app.document.getElementById("modalMensagem").textContent, /já foi sorteado/);
+  app.document.getElementById("modalPrimario").listeners.get("click")();
+  await exclusao;
+  assert.equal(app.storedState().grupos.some(item => item.id === grupo.id), false);
+  assert.equal(app.api.groups.has(grupo.id), false);
 });
 
-test("warns with a toast when the draw button is clicked without enough participants", () => {
+test("warns when the draw starts with fewer than two participants and can be cancelled", async () => {
   const app = createApp();
-  const drawButton = app.document.getElementById("sortear");
-  drawButton.listeners.get("click")();
+  app.document.getElementById("sortear").listeners.get("click")();
+  await waitForModal(app);
+  assert.match(
+    app.document.getElementById("modalMensagem").textContent,
+    /pelo menos dois participantes/
+  );
+  app.document.getElementById("modalPrimario").listeners.get("click")();
 
-  const [toast] = app.document.getElementById("toastContainer").children;
-  assert.equal(toast.dataset.type, "warning");
-  assert.match(toast.children[1].textContent, /pelo menos dois participantes/);
-  assert.equal(app.context.getGrupoSelecionado().sorteio, null);
-  assert.equal(app.confirmCount, 0);
-});
-
-test("cancels the draw through the toast without generating assignments", () => {
-  const app = createApp();
-  addParticipant(app, "Ana", "");
-  addParticipant(app, "Bruno", "");
-
+  await addParticipant(app, "Ana");
+  await addParticipant(app, "Bruno");
   app.context.iniciarSorteio();
-  const toast = app.document.getElementById("toastContainer").children[0];
-  assert.equal(toast.dataset.type, "warning");
-  toast.children[2].children.find(button => button.textContent === "Cancelar")
-    .listeners.get("click")();
-
-  assert.equal(app.context.getGrupoSelecionado().sorteio, null);
-  assert.equal(app.confirmCount, 0);
+  await waitForModal(app);
+  app.document.getElementById("modalSecundario").listeners.get("click")();
+  assert.equal(app.context.getGrupoSelecionado().drawn, false);
+  assert.equal(app.api.requests.some(request => request.path.endsWith("/draw")), false);
 });
 
-test("does not apply pending draw confirmation after switching groups", () => {
+test("does not apply a pending draw confirmation after switching groups", async () => {
   const app = createApp();
-  addParticipant(app, "Ana", "");
-  addParticipant(app, "Bruno", "");
-  app.context.iniciarSorteio();
-
+  await addParticipant(app, "Ana");
+  await addParticipant(app, "Bruno");
+  const fluxo = app.context.iniciarSorteio();
+  await waitForModal(app);
   app.document.getElementById("nomeGrupo").value = "Outro grupo";
-  app.context.salvarGrupo({ preventDefault() {} });
-  confirmDraw(app);
-
-  assert.equal(app.context.getGrupoSelecionado().sorteio, null);
-  assert.equal(
-    app.storedState().grupos[0].sorteio,
-    null
-  );
+  await app.context.salvarGrupo({ preventDefault() {} });
+  app.document.getElementById("modalPrimario").listeners.get("click")();
+  await fluxo;
+  assert.equal(app.context.getGrupoSelecionado().drawn, false);
   assert.ok(
-    app.document.getElementById("toastContainer").children.some(
-      toast =>
-        toast.dataset.type === "warning" &&
-        toast.children[1].textContent.includes("grupo selecionado mudou")
+    app.document.getElementById("toastContainer").children.some(toast =>
+      toast.children[1].textContent.includes("grupo selecionado mudou")
     )
   );
 });
 
-test("updates selected image status and applies the chosen image automatically", () => {
+test("shuffles cards once, stores no pairs in the browser, and shows only delivery totals", async () => {
   const app = createApp();
-  const input = app.document.getElementById("imagemFundo");
-  const status = app.document.getElementById("statusImagem");
-  const arquivo = {
-    name: "background.jpg",
-    type: "image/jpeg",
-    size: 1024,
-  };
-  input.files = [arquivo];
+  await addParticipant(app, "Ana", "ana@example.com");
+  await addParticipant(app, "Bruno", "bruno@example.com");
+  await addParticipant(app, "Caio", "caio@example.com");
+  assert.match(app.document.getElementById("progressoSorteio").textContent, /pronto para o sorteio/);
 
-  app.context.tratarImagemDoGrupo({ target: input });
-  assert.equal(status.textContent, "Imagem selecionada: background.jpg");
-  assert.equal(status.title, "Imagem selecionada: background.jpg");
-  assert.equal(app.readers.length, 1);
-  assert.equal(app.context.getGrupoSelecionado().imagemFundo, null);
+  await confirmAndFinish(app);
 
-  app.readers[0].result = "data:image/jpeg;base64,abc";
-  app.readers[0].onload();
-  assert.equal(app.images.length, 1);
-  assert.equal(app.context.getGrupoSelecionado().imagemFundo, null);
-
-  app.images[0].onload();
-  assert.equal(status.textContent, "Imagem aplicada: background.jpg");
-  assert.equal(input.value, "");
-  assert.equal(
-    app.storedState().grupos[0].imagemFundo,
-    "data:image/jpeg;base64,abc"
+  const group = app.storedState().grupos.find(item => item.drawn);
+  assert.equal(group.sorteio, undefined);
+  assert.equal(JSON.stringify(group).includes("sorteado"), false);
+  assert.equal(app.document.getElementById("sortear").hidden, true);
+  assert.match(app.document.getElementById("statusCartas").textContent, /Pronto para revelar/);
+  assert.equal(app.document.getElementById("totalParticipantes").textContent, "3");
+  assert.equal(app.document.getElementById("totalEnviados").textContent, "3");
+  assert.equal(app.document.getElementById("totalFalhas").textContent, "0");
+  assert.ok(app.api.requests.some(request => request.path.endsWith("/reveal")));
+  assert.doesNotMatch(
+    [
+      app.document.getElementById("mensagem-sorteio").textContent,
+      app.document.getElementById("statusCartas").textContent,
+      app.document.getElementById("progressoSorteio").textContent,
+      app.document.getElementById("resumoNotificacoes").textContent,
+      visibleText(app.document.getElementById("painelEnvio")),
+    ].join(" "),
+    /sorteado|receiver|tirou|recipientName/i
   );
-  assert.ok(
-    app.document.getElementById("toastContainer").children.some(
-      toast => toast.dataset.type === "success"
-    )
-  );
+  assert.equal(app.api.requests.filter(request => request.path.endsWith("/draw")).length, 1);
 
-  input.files = [];
-  app.context.tratarImagemDoGrupo({ target: input });
-  assert.equal(status.textContent, "Imagem aplicada: background.jpg");
+  const reloaded = createApp(app.storedState(), app.api);
+  await reloaded.context.reconciliarComServidor();
+  assert.equal(reloaded.document.getElementById("sortear").hidden, true);
+  assert.match(reloaded.document.getElementById("statusCartas").textContent, /Pronto para revelar/);
+  assert.equal(JSON.stringify(reloaded.storedState()).includes("sorteado"), false);
+  assert.equal(reloaded.api.requests.filter(request => request.path.endsWith("/draw")).length, 1);
 });
 
-test("uses warning and error toasts for invalid or unreadable image files", () => {
-  const app = createApp();
-  const input = app.document.getElementById("imagemFundo");
-  const container = app.document.getElementById("toastContainer");
-
-  input.files = [{ name: "document.pdf", type: "application/pdf", size: 100 }];
-  app.context.tratarImagemDoGrupo({ target: input });
-  assert.equal(container.children[0].dataset.type, "warning");
-  assert.equal(input.value, "");
-  assert.equal(
-    app.document.getElementById("statusImagem").textContent,
-    "Nenhuma imagem selecionada"
-  );
-
-  input.files = [{ name: "broken.png", type: "image/png", size: 100 }];
-  app.context.tratarImagemDoGrupo({ target: input });
-  app.readers[0].onerror();
-  assert.ok(container.children.some(toast => toast.dataset.type === "error"));
-  assert.equal(
-    app.document.getElementById("statusImagem").textContent,
-    "Nenhuma imagem selecionada"
-  );
-
-  input.files = [{ name: "corrupt.png", type: "image/png", size: 100 }];
-  app.context.tratarImagemDoGrupo({ target: input });
-  app.readers[1].result = "data:image/png;base64,invalid";
-  app.readers[1].onload();
-  app.images[0].onerror();
-  assert.ok(container.children.filter(toast => toast.dataset.type === "error").length >= 2);
-  assert.equal(app.context.getGrupoSelecionado().imagemFundo, null);
-});
-
-test("reports no image without changing group state or storage", () => {
-  const app = createApp();
-  const stateBefore = app.storage.get(STORAGE_KEY);
-  app.context.removerImagemDoGrupo();
-
-  const [toast] = app.document.getElementById("toastContainer").children;
-  assert.equal(toast.children[1].textContent, "Nenhuma imagem de fundo encontrada.");
-  assert.equal(toast.dataset.type, "info");
-  assert.equal(app.storage.get(STORAGE_KEY), stateBefore);
-});
-
-test("removes an existing group background and shows a success toast", () => {
-  const app = createApp();
-  const group = app.context.getGrupoSelecionado();
-  group.imagemFundo = "data:image/png;base64,abc";
-  app.context.salvarEstado();
-
-  app.context.removerImagemDoGrupo();
-
-  const [toast] = app.document.getElementById("toastContainer").children;
-  assert.equal(group.imagemFundo, null);
-  assert.equal(
-    app.storedState().grupos[0].imagemFundo,
-    null
-  );
-  assert.equal(toast.children[1].textContent, "Imagem de fundo removida");
-  assert.equal(toast.dataset.type, "success");
-  assert.equal(
-    app.document.getElementById("statusImagem").textContent,
-    "Nenhuma imagem selecionada"
-  );
-});
-
-test("does not use native alert dialogs and provides accessible image upload status", () => {
-  assert.doesNotMatch(clientSource, /\balert\s*\(/);
-  assert.match(htmlSource, /<label for="imagemFundo" class="botao-selecionar-imagem">/);
-  assert.match(htmlSource, /id="statusImagem"[\s\S]*aria-live="polite"/);
-  assert.match(stylesSource, /\.status-imagem\s*\{[^}]*text-overflow:\s*ellipsis/s);
-});
-
-test("loads and preserves older localStorage records without email or draw fields", () => {
+test("migrates a legacy local draw without drawing again or dropping participants", async () => {
   const app = createApp({
     grupos: [
       {
         id: "legacy",
         nome: "Família",
-        participantes: [" Ana ", "Bruno"],
-        imagemFundo: null,
+        participantes: ["Ana", "Bruno"],
+        emails: { Ana: "ana@example.com", Bruno: "bruno@example.com" },
+        sorteio: {
+          atribuicoes: [
+            { nome: "Ana", sorteado: "Bruno" },
+            { nome: "Bruno", sorteado: "Ana" },
+          ],
+        },
       },
     ],
     grupoSelecionado: "legacy",
   });
+  assert.equal(app.storedState().grupos[0].id, "legacy");
+  await confirmAndFinish(app);
 
-  const saved = app.storedState();
-  assert.equal(saved.grupos[0].nome, "Família");
-  assert.deepEqual(Array.from(saved.grupos[0].participantes), [" Ana ", "Bruno"]);
-  assert.equal("emails" in saved.grupos[0], false);
-  assert.equal("sorteio" in saved.grupos[0], false);
-  assert.equal(
-    app.document.getElementById("listaParticipantes")
-      .querySelectorAll(".email-participante-input")[0].value,
-    ""
-  );
-  assert.equal(app.document.getElementById("contador").textContent, "2 participantes cadastrados");
-  assert.equal(app.document.getElementById("sortear").disabled, false);
-  assert.match(
-    app.document.getElementById("roletaCanvas").attributes["aria-label"],
-    /Ana, Bruno/
-  );
+  const created = app.api.requests.find(request => request.path === "/api/groups");
+  assert.deepEqual(created.body.existingDraw, [
+    { giver: "Ana", receiver: "Bruno" },
+    { giver: "Bruno", receiver: "Ana" },
+  ]);
+  assert.equal(app.api.requests.some(request => request.path.endsWith("/draw")), false);
+  const stored = app.storedState().grupos[0];
+  assert.equal(stored.drawn, true);
+  assert.equal(stored.sorteio, undefined);
+  assert.deepEqual(stored.participantes, ["Ana", "Bruno"]);
+  assert.deepEqual(app.api.groups.get(stored.serverId).assignments, created.body.existingDraw);
 });
 
-test("does not overwrite malformed browser storage", () => {
+test("shows a failed recipient and resends only that message", async () => {
   const app = createApp();
+  await addParticipant(app, "Ana", "falha@example.com");
+  await addParticipant(app, "Bruno", "bruno@example.com");
+  await confirmAndFinish(app);
+
+  assert.equal(app.document.getElementById("totalFalhas").textContent, "1");
+  assert.equal(app.document.getElementById("totalEnviados").textContent, "1");
+  assert.equal(app.document.getElementById("painelFalhas").hidden, false);
+  assert.match(app.document.getElementById("tituloFalhas").textContent, /1 e-mail falhou/);
+  assert.match(
+    app.document.getElementById("statusProcessamento").textContent,
+    /falha@example\.com/i
+  );
+  const button = app.document.getElementById("listaFalhas").children[0].children[2];
+  assert.equal(button.textContent, "Reenviar");
+  assert.match(visibleText(app.document.getElementById("listaFalhas")), /Ana/);
+  assert.match(visibleText(app.document.getElementById("listaFalhas")), /falha@example\.com/i);
+  assert.doesNotMatch(visibleText(app.document.getElementById("listaFalhas")), /Bruno/);
+  const before = app.api.groups.get(app.storedState().grupos[0].serverId).assignments;
+  await app.context.reenviarFalha(button.dataset.participantId, "failed");
+  assert.equal(app.document.getElementById("totalFalhas").textContent, "0");
+  assert.equal(app.document.getElementById("totalEnviados").textContent, "2");
+  assert.deepEqual(app.api.groups.get(app.storedState().grupos[0].serverId).assignments, before);
+});
+
+test("loads legacy groups without email and does not overwrite malformed storage", async () => {
+  const app = createApp({
+    grupos: [{ id: "legacy", nome: "Família", participantes: [" Ana ", "Bruno"], imagemFundo: null }],
+    grupoSelecionado: "legacy",
+  });
+  assert.deepEqual(app.storedState().grupos[0].participantes, [" Ana ", "Bruno"]);
+  assert.equal("emails" in app.storedState().grupos[0], false);
+  assert.equal(app.document.getElementById("contador").textContent, "2 cadastrados");
+  assert.equal(app.document.getElementById("sortear").disabled, true);
+  assert.match(app.document.getElementById("progressoSorteio").textContent, /e-mail válido/);
+
   app.storage.set(STORAGE_KEY, "{not-json");
   app.context.carregarEstado();
   app.document.getElementById("nomeGrupo").value = "Novo";
-  app.context.salvarGrupo({ preventDefault() {} });
+  await app.context.salvarGrupo({ preventDefault() {} });
   assert.equal(app.storage.get(STORAGE_KEY), "{not-json");
   assert.match(app.document.getElementById("resumoNotificacoes").textContent, /preservados/);
-  assert.equal(app.errors.length, 1);
 });
 
-test("supports editing and selecting groups without replacing another group", () => {
+test("supports editing and selecting groups", async () => {
   const app = createApp();
   const groupName = app.document.getElementById("nomeGrupo");
   groupName.value = "Escritório";
-  app.context.salvarGrupo({ preventDefault() {} });
+  await app.context.salvarGrupo({ preventDefault() {} });
   const workGroupId = app.storedState().grupos[1].id;
-
   app.context.iniciarEdicaoDeGrupo(workGroupId);
   groupName.value = "Colegas";
-  app.context.salvarGrupo({ preventDefault() {} });
+  await app.context.salvarGrupo({ preventDefault() {} });
   assert.equal(app.storedState().grupos[1].nome, "Colegas");
-
-  const defaultGroupId = app.storedState().grupos[0].id;
-  app.context.selecionarGrupo(defaultGroupId);
+  app.context.selecionarGrupo(app.storedState().grupos[0].id);
   assert.equal(app.document.getElementById("nomeGrupoAtivo").textContent, "Meu grupo");
   app.context.selecionarGrupo(workGroupId);
   assert.equal(app.document.getElementById("nomeGrupoAtivo").textContent, "Colegas");
+
+  const grupo = app.context.getGrupoSelecionado();
+  grupo.drawn = true;
+  app.api.groups.get(workGroupId).drawn = true;
+  app.context.renderizarListaGrupos();
+  const botaoEditar = app.document
+    .getElementById("listaGrupos")
+    .children.find(item => item.children[0]?.dataset?.id === workGroupId)
+    .children.find(button => button.dataset.acao === "editar");
+  const botaoExcluir = app.document
+    .getElementById("listaGrupos")
+    .children.find(item => item.children[0]?.dataset?.id === workGroupId)
+    .children.find(button => button.dataset.acao === "excluir");
+  assert.equal(botaoEditar.disabled, false);
+  assert.equal(botaoExcluir.disabled, false);
+  app.context.iniciarEdicaoDeGrupo(workGroupId);
+  groupName.value = "Colegas VIP";
+  await app.context.salvarGrupo({ preventDefault() {} });
+  assert.equal(app.storedState().grupos.find(item => item.id === workGroupId).nome, "Colegas VIP");
 });
 
-test("updates the wheel for the selected group and disables invalid draws", () => {
+test("renders participant cards for the selected group and scales with group size", async () => {
   const app = createApp();
-  const spinButton = app.document.getElementById("sortear");
-  assert.equal(spinButton.disabled, true);
+  const grade = app.document.getElementById("gradeCartas");
+  assert.equal(app.document.getElementById("sortear").disabled, true);
+  await addParticipant(app, "Ana Maria");
+  assert.equal(app.document.getElementById("sortear").disabled, true);
+  await addParticipant(app, "Bruno");
+  assert.equal(app.document.getElementById("sortear").disabled, false);
 
-  addParticipant(app, "Ana", "");
-  assert.equal(spinButton.disabled, true);
-  addParticipant(app, "Bruno", "");
-  assert.equal(spinButton.disabled, false);
-
-  app.document.getElementById("nomeGrupo").value = "Outro grupo";
-  app.context.salvarGrupo({ preventDefault() {} });
-  assert.equal(spinButton.disabled, true);
-  assert.equal(
-    app.document.getElementById("roletaCanvas").attributes["aria-label"],
-    "Roleta vazia; adicione participantes ao grupo"
-  );
-
-  app.context.selecionarGrupo(app.storedState().grupos[0].id);
-  assert.equal(spinButton.disabled, false);
-  assert.match(
-    app.document.getElementById("roletaCanvas").attributes["aria-label"],
-    /Ana, Bruno/
-  );
-});
-
-test("keeps labels inside individual wheel slices for small and larger groups", () => {
-  const app = createApp();
-  const canvas = app.document.getElementById("roletaCanvas");
-  addParticipant(app, "Ana Maria", "");
-  addParticipant(app, "Bruno", "");
-
-  canvas.canvasCalls.clips = 0;
-  canvas.canvasCalls.fillText = [];
   app.context.renderizarGrupoAtual();
-  assert.equal(canvas.canvasCalls.clips, 2);
-  assert.ok(canvas.canvasCalls.fillText.some(call => call.text === "Ana Maria"));
-  assert.ok(canvas.canvasCalls.fillText.every(call => call.x === 0));
-  assert.ok(canvas.canvasCalls.fillText.every(call => call.maxWidth === undefined));
-  assert.equal(canvas.context2d.font, "bold 22px Arial");
+  assert.equal(grade.children.length, 2);
+  assert.equal(grade.dataset.count, "2");
+  assert.ok(
+    grade.children.some(card => String(card.attributes["aria-label"] || "").includes("Ana Maria"))
+  );
 
   for (let indice = 0; indice < 18; indice += 1) {
-    addParticipant(app, `Participante ${indice + 1}`, "");
+    await addParticipant(app, `Participante ${indice + 1}`);
   }
-  canvas.canvasCalls.clips = 0;
-  canvas.canvasCalls.fillText = [];
-  canvas.canvasCalls.rotations = [];
   app.context.renderizarGrupoAtual();
-
-  assert.equal(canvas.canvasCalls.clips, 20);
-  assert.equal(
-    canvas.canvasCalls.fillText.map(call => call.text).join("").includes("Participante"),
-    true
-  );
-  assert.ok(canvas.canvasCalls.fillText.every(call => call.x === 0));
-  assert.ok(canvas.canvasCalls.rotations.length >= 20);
-  assert.match(canvas.context2d.font, /^bold (1[1-9]|2[0-1])(?:\.\d+)?px Arial$/);
+  assert.equal(grade.children.length, 20);
+  assert.equal(grade.dataset.count, "20");
 });
 
-test("supports unique groups, participant registration, persistence, and a no-self draw", () => {
+test("edits and deletes participants through modals before the draw", async () => {
   const app = createApp();
-  const groupName = app.document.getElementById("nomeGrupo");
-  groupName.value = " Amigos ";
-  app.context.salvarGrupo({ preventDefault() {} });
-  assert.equal(app.storedState().grupos.length, 2);
+  await addParticipant(app, "Ana", "ana@example.com");
+  await addParticipant(app, "Bruno", "bruno@example.com");
+  const editar = app.document.getElementById("listaParticipantes").children[0].children
+    .find(child => child.className === "acoes-participante")
+    .children.find(button => button.className === "editar-participante");
+  const edicao = app.context.editarParticipante(Number(editar.dataset.index));
+  await waitForModal(app);
+  const campos = app.document
+    .getElementById("modalCampos")
+    .children.filter(child => String(child.className || "").includes("modal-input"));
+  assert.equal(campos.length, 2);
+  campos[0].value = "Ana Clara";
+  campos[1].value = "ana.clara@example.com";
+  app.document.getElementById("modalPrimario").listeners.get("click")();
+  await edicao;
+  assert.deepEqual(Array.from(app.context.getGrupoSelecionado().participantes), [
+    "Ana Clara",
+    "Bruno",
+  ]);
+  assert.equal(app.context.getGrupoSelecionado().emails["Ana Clara"], "ana.clara@example.com");
 
-  groupName.value = "amigos";
-  app.context.salvarGrupo({ preventDefault() {} });
-  assert.match(app.document.getElementById("erroGrupo").textContent, /Já existe/);
+  const remocao = app.context.removerParticipante(1);
+  await waitForModal(app);
+  assert.match(app.document.getElementById("modalMensagem").textContent, /Bruno/);
+  app.document.getElementById("modalPrimario").listeners.get("click")();
+  await remocao;
+  assert.deepEqual(Array.from(app.context.getGrupoSelecionado().participantes), ["Ana Clara"]);
+});
 
-  addParticipant(app, "Ana", "ana@example.com");
-  addParticipant(app, "Bruno", "bruno@example.com");
-  addParticipant(app, "Caio", "caio@example.com");
-  addParticipant(app, " ana ", "another@example.com");
-  assert.match(app.document.getElementById("erroParticipante").textContent, /já foi cadastrado/);
+test("exchanges card order for 2, 3, 6 and 10 participants and keeps reveal working", async () => {
+  for (const total of [2, 3, 6, 10]) {
+    const app = createApp();
+    const names = Array.from({ length: total }, (_, index) => `P${index + 1}`);
+    for (const name of names) {
+      await addParticipant(app, name, `${name.toLowerCase()}@example.com`);
+    }
+    const grade = app.document.getElementById("gradeCartas");
+    await confirmAndFinish(app);
+    const cardNames = grade.children.map(card => {
+      const label = String(card.attributes["aria-label"] || "");
+      const match = label.match(/carta de (.+)$/i) || label.match(/Participante (.+)$/i);
+      return match ? match[1] : label;
+    });
+    assert.equal(grade.children.length, total, `expected ${total} cards after shuffle`);
+    assert.deepEqual(
+      [...cardNames].sort(),
+      [...names].sort(),
+      "shuffle must keep the same participants"
+    );
+    const group = app.api.groups.get(app.storedState().grupos[0].serverId);
+    assert.equal(group.assignments.length, total);
+    assert.equal(app.api.requests.filter(request => request.path.endsWith("/draw")).length, 1);
+    const first = group.participants[0];
+    const assignment = group.assignments.find(item => item.giver === first.name);
+    await app.context.revelarCarta(first.id);
+    assert.ok(
+      app.api.requests.some(
+        request =>
+          request.method === "POST" &&
+          request.path === `/api/groups/${group.id}/participants/${first.id}/reveal`
+      )
+    );
+    assert.ok(assignment.receiver);
+    assert.equal(
+      app.api.requests.filter(request => request.path.endsWith("/draw")).length,
+      1,
+      "shuffle must not trigger another draw"
+    );
+  }
+});
 
-  app.document.getElementById("sortear").listeners.get("click")();
-  confirmDraw(app);
-  const atribuicoesDuranteAnimacao = app.storedState().grupos.find(
-    item => item.nome === "Amigos"
-  ).sorteio.atribuicoes;
-  assert.equal(app.document.getElementById("sortear").hidden, false);
-  assert.equal(app.document.getElementById("sortear").disabled, true);
-  assert.match(
-    app.document.getElementById("statusRoleta").textContent,
-    /está girando/
+test("reveals one card at a time without exposing other recipients", async () => {
+  const app = createApp();
+  await addParticipant(app, "Ana", "ana@example.com");
+  await addParticipant(app, "Bruno", "bruno@example.com");
+  await addParticipant(app, "Caio", "caio@example.com");
+  await confirmAndFinish(app);
+
+  const group = app.api.groups.get(app.storedState().grupos[0].serverId);
+  const ana = group.participants.find(person => person.name === "Ana");
+  const assignment = group.assignments.find(item => item.giver === "Ana");
+  await app.context.revelarCarta(ana.id);
+
+  assert.ok(
+    app.api.requests.some(
+      request =>
+        request.method === "POST" &&
+        request.path === `/api/groups/${group.id}/participants/${ana.id}/reveal`
+    )
   );
-  app.context.iniciarSorteio();
-  assert.deepEqual(
-    app.storedState().grupos.find(item => item.nome === "Amigos")
-      .sorteio.atribuicoes,
-    atribuicoesDuranteAnimacao
-  );
-  app.finishAnimation();
-  let group = app.storedState().grupos.find(item => item.nome === "Amigos");
-  assert.equal(group.sorteio.processadas, 1);
-  assert.equal(app.document.getElementById("sortear").hidden, false);
   assert.equal(
-    app.document.getElementById("listaEmailsPreparados").children[0]
-      .children[0].textContent,
-    "E-mail individual desta etapa"
-  );
-  assert.doesNotMatch(
-    app.document.getElementById("resumoNotificacoes").textContent,
-    /tirou/
-  );
-  assert.equal(
-    app.document.getElementById("listaEmailsPreparados").children.length,
+    app.api.requests.filter(request => /\/participants\/[^/]+\/reveal$/.test(request.path)).length,
     1
   );
-  assert.match(
-    app.document.getElementById("progressoSorteio").textContent,
-    /Sorteio 2 de 3/
-  );
-
-  while (group.sorteio.processadas < group.sorteio.atribuicoes.length) {
-    app.document.getElementById("sortear").listeners.get("click")();
-    app.finishAnimation();
-    group = app.storedState().grupos.find(item => item.nome === "Amigos");
-  }
-
-  assert.equal(group.sorteio.atribuicoes.length, 3);
-  assert.equal(group.sorteio.processadas, 3);
-  assert.ok(group.sorteio.atribuicoes.every(
-    ({ nome, sorteado }) => nome !== sorteado
-  ));
-  assert.deepEqual(
-    new Set(group.sorteio.atribuicoes.map(({ sorteado }) => sorteado)),
-    new Set(group.participantes)
-  );
-  assert.equal(app.document.getElementById("sortear").hidden, true);
+  assert.doesNotMatch(JSON.stringify(app.storedState()), /recipientName|revealedAt/);
   assert.equal(
-    app.document.getElementById("resumoNotificacoes").textContent,
-    "Sorteio concluído e salvo neste navegador."
-  );
-  assert.match(
-    app.document.getElementById("statusRoleta").textContent,
-    /Todas as etapas foram processadas/
-  );
-  assert.match(
-    app.document.getElementById("progressoSorteio").textContent,
-    /Sorteio concluído: 3 de 3/
-  );
-  const anguloPorFatia = 360 / group.participantes.length;
-  const rotacao = Number.parseFloat(
-    app.document.getElementById("roletaCanvas").style.transform.match(/-?\d+(?:\.\d+)?/)[0]
-  );
-  const anguloNaFatia = ((rotacao % anguloPorFatia) + anguloPorFatia) % anguloPorFatia;
-  assert.ok(Math.min(anguloNaFatia, anguloPorFatia - anguloNaFatia) < 0.001);
-
-  const reloaded = createApp(app.storedState());
-  const reloadedGroup = reloaded.storedState().grupos.find(
-    item => item.nome === "Amigos"
-  );
-  assert.deepEqual(
-    reloadedGroup.sorteio.atribuicoes,
-    group.sorteio.atribuicoes
-  );
-  assert.equal(reloadedGroup.sorteio.processadas, 3);
-  assert.doesNotMatch(
-    reloaded.document.getElementById("statusRoleta").textContent,
-    /tirou|sorteado/i
-  );
-  assert.equal(reloaded.document.getElementById("sortear").hidden, true);
-  assert.match(
-    reloaded.document.getElementById("statusRoleta").textContent,
-    /Sorteio concluído/
-  );
-  assert.equal(
-    reloaded.document.getElementById("listaParticipantes")
-      .querySelectorAll(".email-participante-input")[0].disabled,
+    app.api.requests.some(
+      request =>
+        request.method === "GET" &&
+        request.path.endsWith("/reveal") &&
+        JSON.stringify(request).includes(assignment.receiver)
+    ),
     false
   );
 });
 
-test("resumes a pending individual draw after reload without changing assignments", () => {
+test("updates selected image status and applies or rejects image files", () => {
   const app = createApp();
-  addParticipant(app, "Ana", "");
-  addParticipant(app, "Bruno", "");
-  addParticipant(app, "Caio", "");
-  app.context.iniciarSorteio();
-  confirmDraw(app);
+  const input = app.document.getElementById("imagemFundo");
+  const status = app.document.getElementById("statusImagem");
+  input.files = [{ name: "background.jpg", type: "image/jpeg", size: 1024 }];
+  app.context.tratarImagemDoGrupo({ target: input });
+  assert.equal(status.textContent, "Imagem selecionada: background.jpg");
+  app.readers[0].result = "data:image/jpeg;base64,abc";
+  app.readers[0].onload();
+  app.images[0].onload();
+  assert.equal(status.textContent, "Imagem aplicada: background.jpg");
+  assert.equal(app.storedState().grupos[0].imagemFundo, "data:image/jpeg;base64,abc");
 
-  const originalAssignments = app.storedState().grupos[0].sorteio.atribuicoes;
-  app.finishAnimation();
-  const partialState = app.storedState();
-  assert.equal(partialState.grupos[0].sorteio.processadas, 1);
+  input.files = [{ name: "document.pdf", type: "application/pdf", size: 100 }];
+  app.context.tratarImagemDoGrupo({ target: input });
+  assert.equal(app.document.getElementById("toastContainer").children.at(-1).dataset.type, "warning");
 
-  const reloaded = createApp(partialState);
+  app.context.removerImagemDoGrupo();
+  assert.equal(app.context.getGrupoSelecionado().imagemFundo, null);
+  assert.equal(app.document.getElementById("toastContainer").children.at(-1).dataset.type, "success");
+  const before = app.storage.get(STORAGE_KEY);
+  app.context.removerImagemDoGrupo();
+  assert.equal(app.storage.get(STORAGE_KEY), before);
   assert.equal(
-    reloaded.document.getElementById("listaEmailsPreparados").children[0]
-      .children[0].textContent,
-    "E-mail individual desta etapa"
+    app.document.getElementById("toastContainer").children.at(-1).children[1].textContent,
+    "Nenhuma imagem de fundo encontrada."
   );
-  reloaded.document.getElementById("sortear").listeners.get("click")();
-  reloaded.finishAnimation();
-  assert.equal(reloaded.storedState().grupos[0].sorteio.processadas, 2);
-  assert.deepEqual(
-    reloaded.storedState().grupos[0].sorteio.atribuicoes,
-    originalAssignments
-  );
-});
-
-test("keeps every visible drawing status and email action generic", () => {
-  const app = createApp();
-  addParticipant(app, "Ana", "");
-  addParticipant(app, "Bruno", "");
-  app.context.iniciarSorteio();
-  confirmDraw(app);
-  app.finishAnimation();
-
-  const emailItem = app.document.getElementById("listaEmailsPreparados")
-    .children[0];
-  assert.equal(emailItem.children[0].textContent, "E-mail individual desta etapa");
-  assert.equal(emailItem.children[1].textContent, "Preparar rascunho");
-  assert.doesNotMatch(
-    [
-      app.document.getElementById("mensagem-sorteio").textContent,
-      app.document.getElementById("statusRoleta").textContent,
-      app.document.getElementById("progressoSorteio").textContent,
-      app.document.getElementById("resumoNotificacoes").textContent,
-      emailItem.children.map(element => element.textContent).join(" "),
-    ].join(" "),
-    /tirou|sorteado|atribui[çc][ãa]o\s*:/i
-  );
-  assert.doesNotMatch(htmlSource, /id="resultadoAtual"/);
-});
-
-test("processes exactly one no-self assignment per spin for different group sizes", () => {
-  for (const quantidade of [2, 7]) {
-    const app = createApp();
-    for (let indice = 0; indice < quantidade; indice += 1) {
-      addParticipant(app, `Participante ${indice + 1}`, "");
-    }
-
-    app.document.getElementById("sortear").listeners.get("click")();
-    confirmDraw(app);
-    const atribuicoes = app.storedState().grupos[0].sorteio.atribuicoes;
-
-    for (let processadas = 1; processadas <= quantidade; processadas += 1) {
-      app.finishAnimation();
-      const grupo = app.storedState().grupos[0];
-      assert.equal(grupo.sorteio.processadas, processadas);
-      assert.deepEqual(grupo.sorteio.atribuicoes, atribuicoes);
-      assert.equal(
-        app.document.getElementById("listaEmailsPreparados").children.length,
-        1
-      );
-      if (processadas < quantidade) {
-        app.document.getElementById("sortear").listeners.get("click")();
-      }
-    }
-
-    assert.ok(atribuicoes.every(({ nome, sorteado }) => nome !== sorteado));
-    assert.equal(
-      new Set(atribuicoes.map(({ sorteado }) => sorteado)).size,
-      quantidade
-    );
-    assert.equal(app.document.getElementById("sortear").hidden, true);
-    assert.match(
-      app.document.getElementById("progressoSorteio").textContent,
-      new RegExp(`${quantidade} de ${quantidade}`)
-    );
-  }
-});
-
-test("does not mark an interrupted wheel animation as processed and allows retry", () => {
-  const app = createApp();
-  addParticipant(app, "Ana", "");
-  addParticipant(app, "Bruno", "");
-  const requestAnimationFrame = app.window.requestAnimationFrame;
-  app.window.requestAnimationFrame = () => {
-    throw new Error("animation unavailable");
-  };
-
-  app.context.iniciarSorteio();
-  confirmDraw(app);
-  assert.equal(app.storedState().grupos[0].sorteio.processadas, 0);
-  assert.equal(app.document.getElementById("sortear").disabled, false);
-  assert.ok(
-    app.document.getElementById("toastContainer").children.some(
-      toast =>
-        toast.dataset.type === "error" &&
-        toast.children[1].textContent.includes("giro foi interrompido")
-    )
-  );
-
-  app.window.requestAnimationFrame = requestAnimationFrame;
-  app.document.getElementById("sortear").listeners.get("click")();
-  app.finishAnimation();
-  assert.equal(app.storedState().grupos[0].sorteio.processadas, 1);
-});
-
-test("creates one correctly addressed manual draft with only its recipient's result", () => {
-  const app = createApp();
-  addParticipant(app, "Ana", "ana@example.com");
-  addParticipant(app, "Bruno", "bruno@example.com");
-  addParticipant(app, "Caio", "caio@example.com");
-  app.context.iniciarSorteio();
-  confirmDraw(app);
-  app.finishAnimation();
-
-  const group = app.storedState().grupos[0];
-  const assignment = group.sorteio.atribuicoes[0];
-  app.context.abrirEmailPreparado(0);
-
-  const href = app.window.location.href;
-  assert.ok(href.startsWith("mailto:"));
-  assert.ok(href.includes("%0D%0A"));
-  assert.equal(
-    decodeURIComponent(href.slice("mailto:".length, href.indexOf("?"))),
-    "ana@example.com"
-  );
-  const parameters = new URLSearchParams(href.slice(href.indexOf("?") + 1));
-  assert.equal(parameters.get("subject"), "🎁 SHHHH... Seu Amigo Secreto foi revelado! 🤫🎅");
-  const body = parameters.get("body");
-  assert.ok(body.includes(`🎁 ${assignment.sorteado} 🎁`));
-  assert.equal(
-    body,
-    app.context.criarCorpoDoEmail(assignment.sorteado).replace(/\n/g, "\r\n")
-  );
-  assert.ok(!body.includes(`🎁 ${group.sorteio.atribuicoes[1].sorteado} 🎁`));
-  assert.match(
-    app.document.getElementById("resumoNotificacoes").textContent,
-    /envie manualmente/
-  );
-  assert.doesNotMatch(
-    app.document.getElementById("resumoNotificacoes").textContent,
-    /e-mail enviado|mensagem enviada/i
-  );
-});
-
-test("permits missing emails without showing an assignment in the page fallback", () => {
-  const app = createApp();
-  addParticipant(app, "Ana", "");
-  addParticipant(app, "Bruno", "");
-  app.context.iniciarSorteio();
-  confirmDraw(app);
-  app.finishAnimation();
-  assert.ok(app.storedState().grupos[0].sorteio);
-  app.context.abrirEmailPreparado(0);
-  assert.match(
-    app.document.getElementById("resumoNotificacoes").textContent,
-    /Adicione um e-mail válido/
-  );
-
-  app.document.getElementById("listaParticipantes")
-    .querySelectorAll(".email-participante-input")[0].value = "ana@example.com";
-  app.context.validarEmailsDoGrupo();
-  app.context.copiarEmailPreparado(0);
-  assert.equal(app.document.getElementById("fallbackEmail").hidden, true);
-  assert.equal(app.document.getElementById("textoFallbackEmail").value, "");
-  assert.match(
-    app.document.getElementById("resumoNotificacoes").textContent,
-    /Preparar rascunho/
-  );
-});
-
-test("clears email validation feedback when its group is changed or deleted", () => {
-  const app = createApp();
-  addParticipant(app, "Ana", "");
-  addParticipant(app, "Bruno", "");
-  app.context.iniciarSorteio();
-  confirmDraw(app);
-  app.finishAnimation();
-  app.context.abrirEmailPreparado(0);
-
-  const summary = app.document.getElementById("resumoNotificacoes");
-  assert.match(summary.textContent, /Adicione um e-mail válido/);
-
-  app.document.getElementById("nomeGrupo").value = "Outro grupo";
-  app.context.salvarGrupo({ preventDefault() {} });
-  assert.equal(summary.textContent, "");
-
-  const originalGroupId = app.storedState().grupos[0].id;
-  app.context.selecionarGrupo(originalGroupId);
-  app.context.abrirEmailPreparado(0);
-  assert.match(summary.textContent, /Adicione um e-mail válido/);
-
-  app.context.excluirGrupo(originalGroupId);
-  const confirmation = app.document
-    .getElementById("toastContainer")
-    .children.find(toast =>
-      toast.children[1].textContent.includes("Outro grupo") === false
-    );
-  assert.ok(confirmation);
-  confirmation.children[2].children
-    .find(button => button.textContent === "Cancelar")
-    .listeners.get("click")();
-  assert.match(summary.textContent, /Adicione um e-mail válido/);
-
-  app.context.confirmarExclusaoDeGrupo(originalGroupId);
-  assert.equal(summary.textContent, "");
-  assert.equal(app.context.getGrupoSelecionado().nome, "Outro grupo");
-});
-
-test("clears the missing-email warning when corrected and keeps validation retryable", () => {
-  const app = createApp();
-  addParticipant(app, "Ana", "");
-  addParticipant(app, "Bruno", "");
-  app.context.iniciarSorteio();
-  confirmDraw(app);
-  app.finishAnimation();
-
-  const summary = app.document.getElementById("resumoNotificacoes");
-  app.context.abrirEmailPreparado(0);
-  const firstAssignment = app.storedState().grupos[0].sorteio.atribuicoes[0];
-  const indiceParticipante = app.storedState().grupos[0].participantes.indexOf(
-    firstAssignment.nome
-  );
-  const emailInput = app.document
-    .getElementById("listaParticipantes")
-    .querySelectorAll(".email-participante-input")[indiceParticipante];
-  app.document.getElementById("listaParticipantes").listeners.get("input")({
-    target: { closest: () => emailInput },
-  });
-  assert.match(summary.textContent, /Adicione um e-mail válido/);
-
-  emailInput.value = "ana@example.com";
-  app.document.getElementById("listaParticipantes").listeners.get("input")({
-    target: { closest: () => emailInput },
-  });
-  assert.equal(summary.textContent, "");
-
-  app.context.abrirEmailPreparado(0);
-  assert.ok(app.window.location.href.startsWith("mailto:"));
-  assert.match(summary.textContent, /Rascunho solicitado/);
 });

@@ -6,12 +6,18 @@
 
     <title>Amigo Secreto</title>
 
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&family=Outfit:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
     <link rel="icon" href="imagens/favicon.ico" />
     <link rel="stylesheet" href="Styles.css" />
   </head>
   <body>
     <header>
-      <h1>🎄 Amigo Secreto 🎁</h1>
+      <h1>Amigo Secreto</h1>
     </header>
 
     <div class="app-shell">
@@ -45,17 +51,152 @@
           </div>
         </form>
 
+        <details class="recuperar-grupo">
+          <summary>Recuperar grupo neste navegador</summary>
+          <label for="recuperarId">Identificador do grupo</label>
+          <input id="recuperarId" type="text" autocomplete="off" />
+          <label for="recuperarToken">Chave do organizador</label>
+          <input id="recuperarToken" type="password" autocomplete="off" />
+          <button id="recuperarGrupo" type="button" class="botao-secundario">
+            Recuperar
+          </button>
+          <p id="erroRecuperar" class="erro-grupo" aria-live="polite"></p>
+        </details>
+
         <ul id="listaGrupos" class="lista-grupos" aria-live="polite"></ul>
+        <p id="referenciaGrupo" class="id-grupo" hidden></p>
+        <button id="copiarChave" type="button" class="botao-ghost" hidden>
+          Copiar chave do organizador
+        </button>
+        <div class="imagem-grupo">
+          <label for="imagemFundo">Imagem de fundo do grupo</label>
+          <div class="seletor-imagem">
+            <label for="imagemFundo" class="botao-selecionar-imagem">
+              Escolher imagem
+            </label>
+            <input
+              id="imagemFundo"
+              type="file"
+              accept="image/*"
+              aria-describedby="statusImagem"
+            />
+            <span
+              id="statusImagem"
+              class="status-imagem"
+              role="status"
+              aria-live="polite"
+              title="Nenhuma imagem selecionada"
+            >
+              Nenhuma imagem selecionada
+            </span>
+          </div>
+          <button id="removerImagem" type="button" class="botao-secundario">
+            Remover imagem
+          </button>
+        </div>
+      </aside>
+
+      <main class="conteudo-principal">
+        <section id="experiencia" aria-labelledby="titulo-experiencia" data-estado="aguardando">
+          <header class="experiencia-cabecalho">
+            <div class="experiencia-cabecalho-texto">
+              <h2 id="titulo-experiencia">Sorteio e revelação</h2>
+              <p id="mensagem-sorteio">
+                Cada pessoa recebe o resultado no e-mail. Na festa, revele as cartas uma a uma.
+              </p>
+            </div>
+            <div class="experiencia-estado">
+              <p id="statusCartas" class="estado-sorteio" role="status" aria-live="polite"></p>
+              <p id="progressoRevelacao" class="progresso-revelacao" role="status" aria-live="polite"></p>
+            </div>
+          </header>
+
+          <div
+            id="palcoCartas"
+            class="palco-cartas"
+            aria-live="polite"
+            aria-relevant="additions text"
+          >
+            <div id="gradeCartas" class="grade-cartas" aria-label="Cartas dos participantes"></div>
+          </div>
+
+          <footer class="experiencia-rodape">
+            <p id="progressoSorteio" class="experiencia-status" role="status" aria-live="polite">
+              Adicione participantes para iniciar o sorteio.
+            </p>
+            <p id="resumoNotificacoes" class="experiencia-status experiencia-status-secundario" role="status" aria-live="polite"></p>
+
+            <div class="experiencia-controles">
+              <div id="painelEnvio" class="faixa-resultados" hidden>
+                <p id="mensagemSucesso" class="mensagem-sucesso" role="status">
+                  Sorteio realizado com sucesso!
+                </p>
+                <div class="metricas-envio" role="group" aria-label="Relatório de envio">
+                  <div class="metrica">
+                    <span id="totalParticipantes" class="metrica-valor">0</span>
+                    <span class="metrica-label">Participantes</span>
+                  </div>
+                  <div class="metrica">
+                    <span id="totalEnviados" class="metrica-valor">0</span>
+                    <span class="metrica-label">E-mails enviados</span>
+                  </div>
+                  <div class="metrica">
+                    <span id="totalPendentes" class="metrica-valor">0</span>
+                    <span class="metrica-label">Pendentes</span>
+                  </div>
+                  <div id="linhaFalhas" class="metrica metrica-falhas">
+                    <span id="totalFalhas" class="metrica-valor">0</span>
+                    <span class="metrica-label">Falhas</span>
+                  </div>
+                  <div id="linhaIncertos" class="metrica metrica-incertos" hidden>
+                    <span id="totalIncertos" class="metrica-valor">0</span>
+                    <span class="metrica-label">Resultado incerto</span>
+                  </div>
+                </div>
+                <p id="statusProcessamento" class="status-processamento" role="status"></p>
+                <div id="painelFalhas" class="painel-falhas" hidden>
+                  <h3 id="tituloFalhas">E-mails com falha</h3>
+                  <p class="painel-falhas-ajuda">
+                    Confira abaixo qual destinatário falhou e o motivo informado pelo servidor.
+                  </p>
+                  <ul id="listaFalhas" aria-label="E-mails que precisam de atenção"></ul>
+                </div>
+              </div>
+
+              <div class="acoes-experiencia">
+                <button id="sortear" type="button">Sortear</button>
+                <button id="embaralharCartas" type="button" class="botao-secundario" hidden>
+                  Embaralhar cartas
+                </button>
+                <button id="resetarRevelacao" type="button" class="botao-secundario" hidden>
+                  Reiniciar revelação
+                </button>
+              </div>
+            </div>
+
+            <p class="aviso-privacidade">
+              Pares só no servidor e no e-mail. Na tela, o destinatário aparece ao abrir a carta.
+            </p>
+          </footer>
+        </section>
+      </main>
+
+      <aside class="painel-participantes" aria-label="Participantes">
         <section id="cadastro">
           <div class="cabecalho-cadastro">
-            <h2>Participantes</h2>
+            <div class="cabecalho-cadastro-topo">
+              <h2>Participantes</h2>
+              <p id="contador">0 cadastrados</p>
+            </div>
             <div class="grupo-ativo" aria-live="polite">
-              <span>Grupo atual</span>
+              <span>Grupo</span>
               <strong id="nomeGrupoAtivo">Nenhum grupo</strong>
             </div>
           </div>
 
-          <p id="contador">0 participantes cadastrados</p>
+          <p id="avisoBloqueioParticipantes" class="aviso-bloqueio-participantes" hidden>
+            Grupo já sorteado — participantes bloqueados para preservar o resultado.
+          </p>
 
           <div class="form-participante">
             <label for="participante">Nome</label>
@@ -67,97 +208,51 @@
               autocomplete="name"
               required
             />
-            <label for="emailParticipante">E-mail (opcional)</label>
+            <label for="emailParticipante">E-mail</label>
             <input
               type="email"
               id="emailParticipante"
               maxlength="254"
               placeholder="nome@exemplo.com"
               autocomplete="email"
+              required
             />
             <button id="adicionar" type="button">+ Adicionar participante</button>
             <p id="erroParticipante" class="erro-grupo" aria-live="polite"></p>
           </div>
 
-          <div class="imagem-grupo">
-            <label for="imagemFundo">Imagem de fundo do grupo</label>
-            <div class="seletor-imagem">
-              <label for="imagemFundo" class="botao-selecionar-imagem">
-                Escolher imagem
-              </label>
-              <input
-                id="imagemFundo"
-                type="file"
-                accept="image/*"
-                aria-describedby="statusImagem"
-              />
-              <span
-                id="statusImagem"
-                class="status-imagem"
-                role="status"
-                aria-live="polite"
-                title="Nenhuma imagem selecionada"
-              >
-                Nenhuma imagem selecionada
-              </span>
-            </div>
-            <button id="removerImagem" type="button" class="botao-secundario">
-              Remover imagem
-            </button>
-          </div>
-
           <ul id="listaParticipantes"></ul>
         </section>
       </aside>
-
-      <main class="conteudo-principal">
-        <section id="roleta">
-          <h2>Sorteio e e-mails</h2>
-          <p id="mensagem-sorteio">
-            Cada giro avança uma etapa sem revelar a atribuição. O navegador prepara
-            rascunhos, mas não envia e-mails nem confirma a entrega.
-          </p>
-          <div id="palcoRoleta" class="roleta-palco">
-            <span class="roleta-ponteiro" aria-hidden="true"></span>
-            <canvas
-              id="roletaCanvas"
-              width="720"
-              height="720"
-              role="img"
-              aria-label="Roleta de participantes"
-            >
-              A roleta mostra os participantes deste grupo.
-            </canvas>
-          </div>
-          <p id="statusRoleta" role="status" aria-live="polite"></p>
-          <p id="progressoSorteio" role="status" aria-live="polite">
-            Adicione participantes para iniciar o sorteio.
-          </p>
-          <button id="sortear" type="button">Sortear</button>
-          <p id="resumoNotificacoes" role="status" aria-live="polite"></p>
-          <div id="emailsPreparados" hidden>
-            <p>
-              Prepare o rascunho individual desta etapa. A página não mostra
-              quem foi sorteado. Revise e envie manualmente; se o aplicativo
-              não abrir, copie a mensagem.
-            </p>
-            <ul id="listaEmailsPreparados" aria-label="E-mails individuais"></ul>
-            <div id="fallbackEmail" hidden>
-              <label for="textoFallbackEmail">
-                Mensagem para copiar manualmente
-              </label>
-              <textarea id="textoFallbackEmail" readonly></textarea>
-            </div>
-          </div>
-          <p class="aviso-privacidade">
-            Os resultados ficam no armazenamento deste navegador. Não há
-            autenticação: pessoas com acesso a este navegador ou às ferramentas
-            de desenvolvedor podem vê-los.
-          </p>
-        </section>
-      </main>
     </div>
     <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+    <div
+      id="modalRoot"
+      class="modal-root"
+      hidden
+      aria-hidden="true"
+    >
+      <div class="modal-backdrop" data-modal-dismiss="true"></div>
+      <div
+        class="modal-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="modalTitulo"
+        aria-describedby="modalMensagem"
+      >
+        <h2 id="modalTitulo" class="modal-titulo"></h2>
+        <p id="modalMensagem" class="modal-mensagem"></p>
+        <div id="modalCampos" class="modal-campos" hidden></div>
+        <div class="modal-acoes">
+          <button type="button" id="modalSecundario" class="modal-botao modal-botao-secundario" hidden>
+            Cancelar
+          </button>
+          <button type="button" id="modalPrimario" class="modal-botao modal-botao-primario">
+            Entendi
+          </button>
+        </div>
+      </div>
+    </div>
     <script src="Client.js" defer></script>
   </body>
 </html>

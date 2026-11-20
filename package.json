@@ -1,0 +1,15 @@
+{
+  "name": "amigo-secreto",
+  "private": true,
+  "description": "Sorteio presencial de amigo secreto com cartas animadas e envio individual de e-mails.",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test tests/draw.test.cjs tests/server.test.cjs tests/client.test.cjs"
+  },
+  "dependencies": {
+    "nodemailer": "^6.10.1"
+  }
+}
