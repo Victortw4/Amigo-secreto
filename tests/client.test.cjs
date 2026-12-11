@@ -262,8 +262,9 @@ function createMemoryApi() {
       const method = options.method || "GET";
       const token = String(options.headers?.Authorization || "").replace(/^Bearer\s+/i, "");
       const body = options.body ? JSON.parse(options.body) : {};
-      const pathName = String(url);
-      requests.push({ method, path: pathName, body, token });
+      const requested = String(url);
+      const pathName = /^https?:\/\//i.test(requested) ? new URL(requested).pathname : requested;
+      requests.push({ method, path: requested, body, token, credentials: options.credentials });
       const json = (status, data) => ({
         ok: status >= 200 && status < 300,
         status,
@@ -271,6 +272,9 @@ function createMemoryApi() {
           return data;
         },
       });
+      if (method === "GET" && pathName === "/api/health") {
+        return json(200, { ok: true, smtpConfigured: false });
+      }
 
       if (method === "POST" && pathName === "/api/groups") {
         const id = `server-${++sequence}`;
@@ -432,7 +436,7 @@ function createMemoryApi() {
   };
 }
 
-function createApp(savedState = null, api = createMemoryApi()) {
+function createApp(savedState = null, api = createMemoryApi(), options = {}) {
   const elements = new Map();
   const storage = new Map(savedState ? [[STORAGE_KEY, JSON.stringify(savedState)]] : []);
   let ready;
@@ -464,7 +468,8 @@ function createApp(savedState = null, api = createMemoryApi()) {
     setItem: (key, value) => storage.set(key, value),
   };
   const window = {
-    location: {},
+    location: options.location || {},
+    AMIGO_SECRETO_API_BASE: options.apiBase,
     setTimeout: (callback, delay) => {
       timers.push({ callback, delay });
       return timers.length;
@@ -1097,4 +1102,71 @@ test("updates selected image status and applies or rejects image files", () => {
     app.document.getElementById("toastContainer").children.at(-1).children[1].textContent,
     "Nenhuma imagem de fundo encontrada."
   );
+});
+
+test("config.js keeps local development same-origin and only publishes an https API base", () => {
+  const source = fs.readFileSync(path.join(__dirname, "..", "config.js"), "utf8");
+  const configured = source.match(/API_PUBLICA = "([^"]*)"/)[1];
+  if (configured) {
+    assert.match(configured, /^https:\/\/[^/]+(?::\d+)?$/);
+  }
+
+  function baseFor(hostname) {
+    const window = { location: { hostname } };
+    vm.runInNewContext(source, { window }, { filename: "config.js" });
+    return window.AMIGO_SECRETO_API_BASE;
+  }
+
+  assert.equal(baseFor("localhost"), "");
+  assert.equal(baseFor("127.0.0.1"), "");
+  assert.equal(baseFor("victortw4.github.io"), configured.replace(/\/+$/, ""));
+});
+
+test("api() uses the absolute base, refuses insecure http, and does not call Pages without a base", async () => {
+  const pages = createApp(null, createMemoryApi(), {
+    location: { protocol: "https:", hostname: "victortw4.github.io" },
+    apiBase: "",
+  });
+  const before = pages.api.requests.length;
+  await assert.rejects(
+    () => pages.context.api("/api/health"),
+    /não está configurada para o site publicado/
+  );
+  assert.equal(pages.api.requests.length, before);
+
+  const insecure = createApp(null, createMemoryApi(), {
+    location: { protocol: "https:", hostname: "localhost" },
+    apiBase: "http://api.example.com",
+  });
+  const insecureBefore = insecure.api.requests.length;
+  await assert.rejects(() => insecure.context.api("/api/groups"), /HTTPS/);
+  assert.equal(insecure.api.requests.length, insecureBefore);
+
+  const remote = createApp(null, createMemoryApi(), {
+    location: { protocol: "https:", hostname: "localhost" },
+    apiBase: "https://api.example.com/",
+  });
+  const health = await remote.context.api("/api/health");
+  assert.equal(health.ok, true);
+  assert.ok(
+    remote.api.requests.some(
+      request => request.path === "https://api.example.com/api/health" && request.credentials === "omit"
+    )
+  );
+});
+
+test("a connection failure does not create a local substitute group", async () => {
+  const api = createMemoryApi();
+  api.fetch = async () => {
+    throw new Error("offline");
+  };
+  const app = createApp(null, api);
+  app.document.getElementById("nomeGrupo").value = "Família";
+  await app.context.salvarGrupo({ preventDefault() {} });
+  assert.equal(
+    app.document.getElementById("erroGrupo").textContent,
+    "Não foi possível conectar ao servidor."
+  );
+  assert.doesNotMatch(app.document.getElementById("listaGrupos").textContent, /Família/);
+  assert.equal(String(app.storage.get(STORAGE_KEY) || "").includes("Família"), false);
 });

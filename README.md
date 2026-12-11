@@ -17,4 +17,4 @@ no próprio e-mail. Na festa, as cartas revelam o amigo secreto um a um.
   atualizar a página; “Reiniciar revelação” fecha as cartas sem alterar o
   sorteio nem reenviar e-mails.
 
-A hospedagem estática não executa este fluxo. Veja [DEPLOYMENT.md](DEPLOYMENT.md).
+O GitHub Pages publica a página. O sorteio e os e-mails continuam no Node; `config.js` aponta a URL HTTPS da API. Veja [DEPLOYMENT.md](DEPLOYMENT.md).

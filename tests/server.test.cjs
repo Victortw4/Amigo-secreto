@@ -40,11 +40,12 @@ function recordingMailer() {
   };
 }
 
-async function startApp(databasePath, mailer = recordingMailer()) {
+async function startApp(databasePath, mailer = recordingMailer(), allowedOrigins) {
   const app = createApp({
     databasePath,
     mailer,
     resumeOnStart: false,
+    ...(allowedOrigins ? { allowedOrigins } : {}),
   });
   await new Promise(resolve => app.server.listen(0, "127.0.0.1", resolve));
   const { port } = app.server.address();
@@ -686,6 +687,89 @@ test("serves the existing page and does not expose the server or database", asyn
   assert.equal(health.data.ok, true);
   assert.equal(health.data.smtpConfigured, false);
   assert.equal("pass" in health.data, false);
+  const config = await fetch(`${running.base}/config.js`);
+  assert.equal(config.status, 200);
+  const configText = await config.text();
+  assert.match(configText, /AMIGO_SECRETO_API_BASE/);
+  assert.doesNotMatch(configText, /SMTP_/);
+  assert.equal((await fetch(`${running.base}/.env.example`)).status, 404);
   await stopApp(running.app);
   fs.rmSync(directory, { recursive: true, force: true });
+});
+
+test("preflight allows only configured origins and the health check hides SMTP and pairs", async () => {
+  const { directory, databasePath } = tempDatabase();
+  const restricted = tempDatabase();
+  const running = await startApp(databasePath, recordingMailer(), [
+    "https://victortw4.github.io",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+  ]);
+  const closed = await startApp(restricted.databasePath, recordingMailer(), ["https://outro.example"]);
+  try {
+    const allowed = await fetch(`${running.base}/api/groups`, {
+      method: "OPTIONS",
+      headers: {
+        Origin: "https://victortw4.github.io",
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "authorization,content-type",
+      },
+    });
+    assert.equal(allowed.status, 204);
+    assert.equal(await allowed.text(), "");
+    assert.equal(allowed.headers.get("access-control-allow-origin"), "https://victortw4.github.io");
+    assert.match(allowed.headers.get("access-control-allow-methods"), /POST/);
+    assert.match(allowed.headers.get("access-control-allow-headers"), /Authorization/);
+    assert.equal(allowed.headers.get("access-control-allow-credentials"), null);
+
+    const denied = await fetch(`${running.base}/api/groups`, {
+      method: "OPTIONS",
+      headers: { Origin: "https://evil.example" },
+    });
+    assert.equal(denied.status, 204);
+    assert.equal(denied.headers.get("access-control-allow-origin"), null);
+
+    const health = await fetch(`${running.base}/api/health`, {
+      headers: { Origin: "https://victortw4.github.io" },
+    });
+    const healthText = await health.text();
+    const healthData = JSON.parse(healthText);
+    assert.equal(health.status, 200);
+    assert.equal(health.headers.get("access-control-allow-origin"), "https://victortw4.github.io");
+    assert.equal(healthData.ok, true);
+    assert.deepEqual(Object.keys(healthData).sort(), ["node", "ok", "smtpConfigured"]);
+    assert.equal("assignments" in healthData, false);
+
+    const created = await fetch(`${running.base}/api/groups`, {
+      method: "POST",
+      headers: {
+        Origin: "https://victortw4.github.io",
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ name: "CORS", participants: [] }),
+    });
+    const createdData = await created.json();
+    assert.equal(created.status, 201);
+    assert.equal(created.headers.get("access-control-allow-origin"), "https://victortw4.github.io");
+    assert.equal("assignments" in createdData, false);
+    assert.equal(createdData.drawn, false);
+
+    const anonymous = await fetch(`${running.base}/api/groups/${createdData.id}`, {
+      headers: { Origin: "https://victortw4.github.io", Accept: "application/json" },
+    });
+    assert.equal(anonymous.status, 401);
+    assert.equal(anonymous.headers.get("access-control-allow-origin"), "https://victortw4.github.io");
+
+    const blocked = await fetch(`${closed.base}/api/health`, {
+      headers: { Origin: "https://victortw4.github.io" },
+    });
+    assert.equal(blocked.status, 200);
+    assert.equal(blocked.headers.get("access-control-allow-origin"), null);
+  } finally {
+    await stopApp(running.app);
+    await stopApp(closed.app);
+    fs.rmSync(directory, { recursive: true, force: true });
+    fs.rmSync(restricted.directory, { recursive: true, force: true });
+  }
 });

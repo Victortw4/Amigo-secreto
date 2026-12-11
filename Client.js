@@ -446,11 +446,41 @@ function pararAcompanhamento() {
   pollTimer = null;
 }
 
+function baseDaApi() {
+  return String(window.AMIGO_SECRETO_API_BASE || "").replace(/\/+$/, "");
+}
+
+function resolverUrlDaApi(urlPath) {
+  if (!String(urlPath || "").startsWith("/")) {
+    const falha = new Error("Caminho de API inválido.");
+    falha.status = 0;
+    throw falha;
+  }
+  const base = baseDaApi();
+  const protocol = window.location && window.location.protocol ? window.location.protocol : "";
+  const host = window.location && window.location.hostname ? window.location.hostname : "";
+  if (host === "victortw4.github.io" && !base) {
+    const falha = new Error(
+      "A API não está configurada para o site publicado. Defina a URL HTTPS em config.js."
+    );
+    falha.status = 0;
+    throw falha;
+  }
+  if (protocol === "https:" && base.startsWith("http://")) {
+    const falha = new Error("A API precisa ser acessada por HTTPS.");
+    falha.status = 0;
+    throw falha;
+  }
+  return base ? `${base}${urlPath}` : urlPath;
+}
+
 async function api(urlPath, { method = "GET", token, body } = {}) {
+  const destino = resolverUrlDaApi(urlPath);
   let response;
   try {
-    response = await fetch(urlPath, {
+    response = await fetch(destino, {
       method,
+      credentials: "omit",
       headers: {
         Accept: "application/json",
         ...(body === undefined ? {} : { "Content-Type": "application/json" }),
@@ -492,6 +522,22 @@ async function api(urlPath, { method = "GET", token, body } = {}) {
     throw falha;
   }
   return data;
+}
+
+async function verificarDisponibilidadeDoBackend() {
+  try {
+    const saude = await api("/api/health");
+    if (!saude || saude.ok !== true) {
+      const falha = new Error("O servidor da API não está disponível.");
+      falha.status = 0;
+      throw falha;
+    }
+  } catch (erro) {
+    if (armazenamentoInvalido) {
+      return;
+    }
+    resumoNotificacoes.textContent = erro.message || "Não foi possível conectar ao servidor.";
+  }
 }
 
 function aplicarGrupoRemoto(grupo, remoto) {
@@ -3159,4 +3205,5 @@ document.addEventListener("DOMContentLoaded", () => {
   renderizarListaGrupos();
   renderizarGrupoAtual();
   reconciliarComServidor();
+  verificarDisponibilidadeDoBackend();
 });

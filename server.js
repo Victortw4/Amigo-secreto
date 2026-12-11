@@ -46,12 +46,43 @@ function loadEnvFile(file = path.join(ROOT, ".env")) {
   });
 }
 
+const DEFAULT_ALLOWED_ORIGINS = [
+  "https://victortw4.github.io",
+  "http://localhost:3000",
+  "http://127.0.0.1:3000",
+];
+
+function resolveAllowedOrigins(override) {
+  const source = Array.isArray(override)
+    ? override
+    : typeof process.env.ALLOWED_ORIGINS === "string" && process.env.ALLOWED_ORIGINS.trim()
+      ? process.env.ALLOWED_ORIGINS.split(",")
+      : DEFAULT_ALLOWED_ORIGINS;
+  return new Set(source.map(item => String(item).trim()).filter(Boolean));
+}
+
+function corsHeaders(req, allowedOrigins) {
+  const origin = String(req.headers.origin || "");
+  if (!origin) {
+    return {};
+  }
+  const headers = { Vary: "Origin" };
+  if (allowedOrigins.has(origin)) {
+    headers["Access-Control-Allow-Origin"] = origin;
+    headers["Access-Control-Allow-Methods"] = "GET, HEAD, POST, PATCH, DELETE, OPTIONS";
+    headers["Access-Control-Allow-Headers"] = "Accept, Authorization, Content-Type";
+    headers["Access-Control-Max-Age"] = "600";
+  }
+  return headers;
+}
+
 function sendJson(res, status, payload, extraHeaders = {}) {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
     "Content-Length": Buffer.byteLength(body),
+    ...(res.corsHeaders || {}),
     ...extraHeaders,
   });
   res.end(body);
@@ -119,7 +150,7 @@ function contentTypeFor(filePath) {
 function resolvePublicFile(urlPath) {
   const decoded = decodeURIComponent(urlPath);
   const relative = decoded === "/" ? "index.html" : decoded.replace(/^\/+/, "");
-  const allowedRootFiles = new Set(["index.html", "Styles.css", "Client.js"]);
+  const allowedRootFiles = new Set(["index.html", "Styles.css", "Client.js", "config.js"]);
   const candidate = relative.startsWith("imagens/")
     ? relative
     : allowedRootFiles.has(relative)
@@ -166,6 +197,7 @@ function createApp(options = {}) {
   const store = options.store || openStore(resolveDatabasePath(databasePath));
   const mailer = options.mailer || createMailerFromEnv();
   const delivery = createDeliveryService({ store, mailer });
+  const allowedOrigins = resolveAllowedOrigins(options.allowedOrigins);
 
   if (options.recover !== false) {
     delivery.recoverInterrupted();
@@ -176,6 +208,16 @@ function createApp(options = {}) {
       const url = new URL(req.url || "/", "http://localhost");
       const method = req.method || "GET";
       if (url.pathname.startsWith("/api/")) {
+        res.corsHeaders = corsHeaders(req, allowedOrigins);
+        if (method === "OPTIONS") {
+          res.writeHead(204, {
+            "Cache-Control": "no-store",
+            "Content-Length": "0",
+            ...res.corsHeaders,
+          });
+          res.end();
+          return;
+        }
         await handleApi({ req, res, method, url, store, delivery });
         return;
       }
@@ -397,4 +439,10 @@ if (require.main === module) {
   });
 }
 
-module.exports = { createApp, loadEnvFile, resolvePublicFile };
+module.exports = {
+  createApp,
+  loadEnvFile,
+  resolvePublicFile,
+  resolveAllowedOrigins,
+  DEFAULT_ALLOWED_ORIGINS,
+};

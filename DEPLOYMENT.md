@@ -4,20 +4,33 @@ O site deixou de ser apenas arquivos estáticos. Grupos, o sorteio e o envio de
 e-mails dependem de um processo Node.js com um arquivo SQLite em disco
 persistente.
 
-## O que a hospedagem atual não faz
+## O que o GitHub Pages não executa
 
-Não há configuração de Netlify, Vercel, GitHub Pages, Dockerfile ou outro
-provedor neste repositório. O documento anterior tratava o projeto como site
-estático: abrir `index.html` ou publicar os arquivos.
+O Pages publica `index.html`, `config.js`, `Client.js`, `Styles.css` e as imagens.
+Ele não sobe o processo Node.js, não guarda o SQLite e não recebe a senha SMTP.
 
-Essa forma de publicação **não executa** o sorteio nem o envio:
+Publicar só `index.html`, `Client.js` e `Styles.css` deixa a tela no ar. Criar
+grupo, sortear e enviar e-mail chamam a API Node em outro host. Sem a URL
+HTTPS em `config.js`, o navegador no GitHub Pages não chama o próprio domínio
+e mostra o erro de configuração.
 
-- não sobe o processo Node.js;
-- não guarda o arquivo SQLite entre reinícios;
-- não pode guardar a senha SMTP fora do navegador.
+## GitHub Pages e API separada
 
-Publicar só `index.html`, `Client.js` e `Styles.css` deixa a tela no ar, mas
-criar grupo, sortear e enviar e-mail falham ao chamar `/api`.
+O Pages continua com os arquivos estáticos. O processo Node, o SQLite e o SMTP
+ficam numa máquina que permanece no ar, com disco persistente e HTTPS na frente.
+
+`config.js` define `API_PUBLICA` só quando o hostname é `victortw4.github.io`.
+Em `localhost` e `127.0.0.1` a base fica vazia e o `npm start` usa a mesma origem.
+A URL é a origem, por exemplo `https://api.seudominio`, sem caminho e sem barra
+final. Página HTTPS não chama API em `http://`.
+
+`ALLOWED_ORIGINS` lista as origens do navegador que podem ler a API. O valor
+de produção é `https://victortw4.github.io`. O caminho `/Amigo-secreto` não entra
+nessa lista. O preflight `OPTIONS` responde 204. A chave do organizador continua
+no cabeçalho `Authorization`; origem permitida não dispensa essa chave.
+
+O `.env` fica só no servidor. `config.js` não leva SMTP. O health devolve
+`smtpConfigured` e não devolve senha, usuário nem pares.
 
 ## O que o servidor precisa
 
@@ -84,15 +97,36 @@ provedores, use o host SMTP que eles documentam. Não há credencial dentro de
 
 ## Publicar
 
-1. Instale Node.js 22.13 ou superior na máquina ou no serviço.
+O backend entra no ar antes do frontend. Não apague nem substitua o SQLite já
+existente. Se os grupos reais estão em `data/amigo-secreto.sqlite`, copie esse
+arquivo, o `-wal` e o `-shm` para o disco persistente e use esse caminho em
+`DATABASE_PATH`.
+
+1. Instale Node.js 22.13 ou superior na máquina que fica no ar.
 2. Copie o projeto e execute `npm install`.
-3. Crie o diretório persistente do banco e aponte `DATABASE_PATH` para ele.
-4. Preencha o `.env`.
-5. Inicie com `npm start`.
-6. Aponte o proxy HTTPS para `http://127.0.0.1:3000`.
-7. Abra `https://seu-dominio/` e confira `https://seu-dominio/api/health`.
-   A resposta indica `smtpConfigured: true` quando host e remetente existem.
-   Ela não devolve senha nem pares.
+3. Crie o `.env` a partir de `.env.example`. Preencha `DATABASE_PATH`,
+   `ALLOWED_ORIGINS=https://victortw4.github.io` e o SMTP. O `.env` não vai
+   para o GitHub.
+4. Inicie com `npm start`.
+5. Coloque HTTPS na frente de `http://127.0.0.1:3000`. A URL pública é só a
+   origem, sem caminho.
+6. Confira `GET https://<api>/api/health`. A resposta tem `ok: true` e
+   `smtpConfigured: true` quando host e remetente existem. Ela não devolve
+   senha nem pares.
+7. Confira o preflight:
+   `OPTIONS https://<api>/api/groups` com
+   `Origin: https://victortw4.github.io` responde 204 e
+   `Access-Control-Allow-Origin`. Outra origem não recebe esse cabeçalho.
+8. Reinicie o processo e confira de novo o health. Os grupos continuam no
+   mesmo arquivo SQLite.
+9. Só então preencha `API_PUBLICA` em `config.js` com `https://<api>` e
+   publique o frontend no GitHub Pages da branch `main`.
+10. No site `https://victortw4.github.io/Amigo-secreto/`, force a atualização
+    (o cache visto foi de 10 minutos) e crie um grupo de teste. Não rode um
+    sorteio de produção só para validar a conexão.
+
+Enquanto `API_PUBLICA` estiver vazio, o Pages mostra que a API não está
+configurada e não grava um grupo substituto no navegador.
 
 O processo, ao subir, marca como incertos os envios que foram interrompidos no
 meio e retoma os que ainda estão pendentes. Não é preciso deixar o navegador
